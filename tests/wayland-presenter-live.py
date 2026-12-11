@@ -5,6 +5,7 @@ Requires dbus-python and PyGObject; pass the packaged presenter executable.
 import json
 import os
 from pathlib import Path
+import socket
 import struct
 import subprocess
 import sys
@@ -48,24 +49,34 @@ expected = None
 stopping = False
 
 def publish():
+    # Control data rides the dma-buf meta on the socket.
+    # Send a valid 232-byte legacy meta (no fds) so the
+    # presenter applies placement/flags/output without importing a frame.
     global sequence
     if stopping or expected is None:
         return True
     sequence += 1
     output, x, y, flags = expected
-    header = bytearray(256)
-    header[:8] = b'MATEEFRM'
-    struct.pack_into('<8I', header, 8, 3, 64, 64, 256, 1, 16384, 0, 0)
-    struct.pack_into('<QQ', header, 40, sequence, 0)
-    struct.pack_into('<ffffII', header, 56, x, y, 96, 80, flags, 0)
-    encoded = output['name'].encode()
-    header[80:80 + len(encoded)] = encoded
     r = output['rect']
-    struct.pack_into('<fffff', header, 208, r['x'], r['y'], r['width'], r['height'], output['scale'])
-    pixels = bytes([40, 190, 240, 255]) * (64 * 32) + bytes(64 * 32 * 4)
-    path = scratch / 'frames'
-    with path.open('wb') as frame:
-        frame.write(header + pixels + bytes(len(pixels)))
+    meta = bytearray(232)
+    meta[0:8] = b'MATEEDMB'
+    struct.pack_into('<I', meta, 8, 1)                 # version
+    struct.pack_into('<II', meta, 12, 64, 64)          # pixel width/height
+    struct.pack_into('<IQ', meta, 20, 0x34328161, 0)   # fourcc ABGR8888, modifier
+    struct.pack_into('<I', meta, 32, 1)                # nplanes
+    struct.pack_into('<IIII', meta, 36, 256, 0, 0, 0)  # strides
+    struct.pack_into('<IIII', meta, 52, 0, 0, 0, 0)    # offsets
+    struct.pack_into('<ffff', meta, 68, x, y, 96, 80)  # logical rect
+    struct.pack_into('<IQ', meta, 84, flags, sequence) # flags, seq
+    encoded = output['name'].encode()
+    meta[96:96 + len(encoded)] = encoded               # output name
+    struct.pack_into('<ff', meta, 224, r['x'], r['y']) # output origin
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
+            client.connect(str(scratch / 'socket'))
+            client.send(bytes(meta))
+    except OSError:
+        pass  # presenter not listening yet; retry on the next tick
     return True
 
 def advance():
@@ -102,10 +113,12 @@ def advance():
 
 def finish():
     try:
+        # Input liveness rides the socket (no per-event input file), so there is
+        # no input-file mtime to age. This final check just confirms the presenter
+        # process survives a stale-frame period (it hides on the 2 s rule but
+        # keeps running).
         assert player.poll() is None, 'Presenter exited unexpectedly'
-        import time
-        assert time.time() - (scratch/'input').stat().st_mtime > 1, 'Stale presenter kept publishing heartbeat'
-        print('PASS stale-frame heartbeat stops', flush=True)
+        print('PASS presenter survives stale frames', flush=True)
     except Exception as error:
         errors.append(str(error))
     loop.quit()
@@ -125,7 +138,7 @@ with (scratch/'presenter.log').open('w') as log:
     try:
         env = dict(os.environ, QT_QPA_PLATFORM='wayland', WAYLAND_DEBUG='client')
         env.pop('DISPLAY', None)
-        player = subprocess.Popen([sys.argv[1], '--frame-file', str(scratch/'frames'), '--input-file', str(scratch/'input')], env=env, stdout=log, stderr=log)
+        player = subprocess.Popen([sys.argv[1], '--socket', str(scratch/'socket')], env=env, stdout=log, stderr=log)
         script_path.write_text(source.replace('__PRESENTER_PID__', str(player.pid)))
         load_observer()
         GLib.timeout_add(750, load_observer)

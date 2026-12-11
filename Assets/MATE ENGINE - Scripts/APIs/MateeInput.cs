@@ -1,14 +1,22 @@
 using System;
-using System.IO;
 using System.Collections;
 using System.Reflection;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using UnityEngine;
 using UnityEngine.EventSystems;
 
 public static class MateeInput
 {
-    static string path;
+#if UNITY_STANDALONE_LINUX && !UNITY_EDITOR
+    // Input state arrives over the dma-buf socket. The plugin's
+    // receive thread stores the latest input payload; CopyLatestInput copies it
+    // into our reusable buffer (returns bytes copied, or -1 if none yet).
+    const string DmabufPlugin="matee_dmabuf";
+    [DllImport(DmabufPlugin)] static extern int CopyLatestInput(byte[] dst, int capacity);
+    static byte[] inputBuffer;
+    static bool pluginInputUnavailable;
+#endif
     static int polledFrame=-1, x, y, scrollX, scrollY, previousScrollX, previousScrollY;
     static bool pointerInside;
     static Vector2 frameScroll;
@@ -18,46 +26,70 @@ public static class MateeInput
     static bool keyStreamReady;
     static readonly List<uint> typedKeys=new List<uint>();
     static readonly bool[] downFrame=new bool[3], upFrame=new bool[3];
-    public static bool PresenterActive => !string.IsNullOrEmpty(InputPath);
-    static string InputPath {
+    // PresenterActive keys off the dma-buf socket env — set by launch.sh and read
+    // by WaylandFrameBridge.Bootstrap() — as the signal that a presenter is
+    // driving. Cached: the env is fixed for
+    // the process lifetime, and the getters call this every frame.
+    static bool presenterActive, presenterActiveResolved;
+    public static bool PresenterActive {
         get {
-            if (path==null) { path=Environment.GetEnvironmentVariable("MATEENGINE_PRESENTER_INPUT_FILE");
-                if (string.IsNullOrWhiteSpace(path)) { string frames=Environment.GetEnvironmentVariable("MATEENGINE_PRESENTER_FRAME_FILE"); if (!string.IsNullOrWhiteSpace(frames)) path=frames+".input"; } }
-            return path;
+            if (!presenterActiveResolved) {
+                presenterActive=!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("MATEENGINE_DMABUF_SOCKET"));
+                presenterActiveResolved=true;
+            }
+            return presenterActive;
         }
+    }
+    // Read one input-state snapshot from the plugin. Input rides the
+    // dma-buf socket, so there is no per-event file write and no file fallback.
+    // Returns the buffer plus the ACTUAL valid length (the reused plugin buffer is
+    // larger than the payload, so callers must index by validLen, never
+    // buffer.Length).
+    static bool TryReadInput(out byte[] b, out int validLen) {
+        b=null; validLen=0;
+#if UNITY_STANDALONE_LINUX && !UNITY_EDITOR
+        if (!pluginInputUnavailable) {
+            try {
+                if (inputBuffer==null) inputBuffer=new byte[1024];
+                int len=CopyLatestInput(inputBuffer, inputBuffer.Length);
+                if (len>=72) { b=inputBuffer; validLen=len; return true; }
+            } catch (Exception) { pluginInputUnavailable=true; }
+        }
+#endif
+        return false;
     }
     static void Poll() {
         if (polledFrame==Time.frameCount) return; polledFrame=Time.frameCount;
         Array.Clear(downFrame,0,3); Array.Clear(upFrame,0,3);
         frameScroll=Vector2.zero;
         typedKeys.Clear();
-        if (!PresenterActive || !File.Exists(InputPath)) return;
-        try {
-            byte[] b=File.ReadAllBytes(InputPath); if (b.Length<72 || System.Text.Encoding.ASCII.GetString(b,0,8)!="MATEEINP") return;
-            uint version=BitConverter.ToUInt32(b,8); if (version!=1 && version!=2) return;
-            x=BitConverter.ToInt32(b,12); y=BitConverter.ToInt32(b,16); buttons=BitConverter.ToUInt32(b,20);
-            pointerInside=BitConverter.ToUInt32(b,24)!=0;
-            scrollX=BitConverter.ToInt32(b,28); scrollY=BitConverter.ToInt32(b,32);
-            frameScroll=new Vector2((scrollX-previousScrollX)/120f,(scrollY-previousScrollY)/120f);
-            previousScrollX=scrollX; previousScrollY=scrollY;
-            ulong inputSequence=BitConverter.ToUInt64(b,40);
-            for (int i=0;i<3;i++) { down[i]=BitConverter.ToUInt32(b,48+i*4); up[i]=BitConverter.ToUInt32(b,60+i*4);
-                downFrame[i]=inputSequence>previousSequence && down[i]!=previousDown[i];
-                upFrame[i]=inputSequence>previousSequence && up[i]!=previousUp[i];
-                previousDown[i]=down[i]; previousUp[i]=up[i]; }
-            previousSequence=inputSequence;
-            if (version==2 && b.Length>=332) {
-                uint total=BitConverter.ToUInt32(b,72);
-                if (keyStreamReady) {
-                    uint count=Math.Min(total-previousKeyTotal,64u);
-                    for (uint n=count;n>0;n--) {
-                        uint index=(total-n)%64u;
-                        typedKeys.Add(BitConverter.ToUInt32(b,76+(int)index*4));
-                    }
+        if (!PresenterActive) return;
+        byte[] b; int validLen;
+        if (!TryReadInput(out b, out validLen)) return;
+        if (validLen<72 || System.Text.Encoding.ASCII.GetString(b,0,8)!="MATEEINP") return;
+        uint version=BitConverter.ToUInt32(b,8); if (version!=1 && version!=2) return;
+        x=BitConverter.ToInt32(b,12); y=BitConverter.ToInt32(b,16); buttons=BitConverter.ToUInt32(b,20);
+        pointerInside=BitConverter.ToUInt32(b,24)!=0;
+        scrollX=BitConverter.ToInt32(b,28); scrollY=BitConverter.ToInt32(b,32);
+        frameScroll=new Vector2((scrollX-previousScrollX)/120f,(scrollY-previousScrollY)/120f);
+        previousScrollX=scrollX; previousScrollY=scrollY;
+        ulong inputSequence=BitConverter.ToUInt64(b,40);
+        for (int i=0;i<3;i++) { down[i]=BitConverter.ToUInt32(b,48+i*4); up[i]=BitConverter.ToUInt32(b,60+i*4);
+            downFrame[i]=inputSequence>previousSequence && down[i]!=previousDown[i];
+            upFrame[i]=inputSequence>previousSequence && up[i]!=previousUp[i];
+            previousDown[i]=down[i]; previousUp[i]=up[i]; }
+        previousSequence=inputSequence;
+        if (version==2 && validLen>=332) {
+            uint total=BitConverter.ToUInt32(b,72);
+            if (keyStreamReady) {
+                uint count=Math.Min(total-previousKeyTotal,64u);
+                for (uint n=count;n>0;n--) {
+                    uint index=(total-n)%64u;
+                    typedKeys.Add(BitConverter.ToUInt32(b,76+(int)index*4));
                 }
-                previousKeyTotal=total; keyStreamReady=true;
             }
-        } catch (IOException) { }
+            previousKeyTotal=total; keyStreamReady=true;
+        }
     }
     public static uint[] ConsumeTextEvents() { Poll(); var result=typedKeys.ToArray(); typedKeys.Clear(); return result; }
     public static Vector3 MousePosition { get { if (!PresenterActive) return Input.mousePosition; Poll(); return new Vector3(x,Mathf.Max(0,Screen.height-1-y),0); } }

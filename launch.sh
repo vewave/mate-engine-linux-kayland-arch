@@ -24,6 +24,11 @@ export MATEENGINE_BACKEND=wayland SDL_VIDEODRIVER=wayland GDK_BACKEND=wayland
 # SDL otherwise declares the whole Wayland surface opaque even when Unity
 # presents an alpha-capable buffer.
 export SDL_VIDEO_EGL_ALLOW_TRANSPARENCY=1
+# Hybrid-GPU boxes (NVIDIA dGPU + AMD iGPU): pin the Unity player to the NVIDIA
+# dGPU so the RT it renders — and the dma-buf it exports — comes from the same
+# GPU the presenter targets. Guarded so an externally-set value wins; a harmless
+# no-op on non-NVIDIA systems.
+export __NV_PRIME_RENDER_OFFLOAD="${__NV_PRIME_RENDER_OFFLOAD:-1}"
 printf 'MateEngine backend request: native Wayland\n'
 
 presenter="${MATEENGINE_PRESENTER_BINARY:-$(dirname -- "$binary")/matee-wayland-presenter}"
@@ -42,8 +47,14 @@ if [[ -z "$runtime_parent" || ! -d "$runtime_parent" ]]; then
     exit 1
 fi
 transport_dir="$(mktemp -d "$runtime_parent/matee-presenter.XXXXXX")"
-frame_file="$transport_dir/frames"
-input_file="$transport_dir/input"
+# dma-buf is the only display path, so the fd hand-off socket is always set up —
+# no runtime flag. The socket lives inside transport_dir, so
+# the existing cleanup trap removes it with everything else. MATEENGINE_DMABUF_SOCKET
+# is exported for the Unity plugin so it knows where to connect.
+dmabuf_socket="$transport_dir/dmabuf.sock"
+dmabuf_args=(--socket "$dmabuf_socket")
+export MATEENGINE_DMABUF_SOCKET="$dmabuf_socket"
+printf 'MateEngine dma-buf socket transport: %s\n' "$dmabuf_socket"
 presenter_pid=""
 player_pid=""
 cleanup() {
@@ -55,11 +66,9 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 env -u DISPLAY QT_QPA_PLATFORM=wayland "$presenter" \
-    --frame-file "$frame_file" --input-file "$input_file" &
+    "${dmabuf_args[@]}" &
 presenter_pid=$!
 export MATEENGINE_PRESENTER_PID="$presenter_pid"
-export MATEENGINE_PRESENTER_FRAME_FILE="$frame_file"
-export MATEENGINE_PRESENTER_INPUT_FILE="$input_file"
 # Transparency relies on SDL's EGL alpha path, so request OpenGL Core unless
 # the caller chose a graphics API; Unity would otherwise default to Vulkan and
 # present an opaque window.

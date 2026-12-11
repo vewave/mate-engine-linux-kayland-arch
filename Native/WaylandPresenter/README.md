@@ -17,22 +17,25 @@ performance / parity on their KDE native Wayland setup. See
 [validation](VALIDATION.md) for the acceptance scope, automated checks, and
 interactive regression matrix.
 
-Without arguments the executable renders a translucent feasibility-test shape.
-With `--frame-file PATH`, it consumes the versioned, double-buffered RGBA stream
-written by `WaylandFrameBridge` and derives an input region from pixels
-whose alpha is at least 8/255. Each logical input cell must be opaque across
-its covered source pixels, so scaling cannot turn a masked area into a click
-target. A partially written frame is skipped.
-The frame header also carries position, topmost state, and the graphics-API
-dependent vertical-orientation flag. Topmost uses the layer-shell overlay layer;
-disabling it uses the bottom layer so ordinary application windows can cover
-Matee.
+Without arguments (and without `--socket`) the window stays transparent: there
+is no demo fallback, dma-buf is the only display source. In production mode
+(`--socket PATH`) the Unity player exports each frame as an EGL dma-buf and
+sends the fd plus a 232-byte control meta (placement, flags, output) over the
+socket, which the listener applies and uses to import the frame. An alpha mask
+supplied over the same socket derives the input region; each logical input cell
+is accepted only when the median alpha of its covered source pixels is at least
+8/255, so scaling cannot turn a masked area into a click target. Topmost uses
+the layer-shell overlay layer; disabling it uses the bottom layer so ordinary
+application windows can cover Matee.
 
-`--input-file PATH` publishes pointer state, scroll totals, lossless per-button
-transition counters, and a bounded Unicode text-event ring. Unity installs the
-pointer source through `BaseInput.inputOverride` and delivers text to focused
-Avatar Controls fields. A 250 ms heartbeat lets the
-Unity bridge restore its source window if the presenter stops.
+Input state — pointer position, scroll totals, lossless per-button transition
+counters, and a bounded Unicode text-event ring — is published over the dma-buf
+socket when `--socket` is set, so there is no per-event file write.
+There is no file-based input path: the legacy `--input-file` fallback was removed
+once the socket became the only input sink. Unity installs the pointer source
+through `BaseInput.inputOverride` and delivers text to focused Avatar Controls
+fields. A 250 ms heartbeat lets the Unity bridge restore its source window if the
+presenter stops.
 
 Build it against the system Qt 6 (`qt6-base`, `qt6-wayland`, and
 `layer-shell-qt` on Arch) from the repository root, then run it:
@@ -42,15 +45,52 @@ Build it against the system Qt 6 (`qt6-base`, `qt6-wayland`, and
 env -u DISPLAY QT_QPA_PLATFORM=wayland ./Native/WaylandPresenter/build/matee-wayland-presenter
 ```
 
-To consume frames from a player started with the bridge environment variable:
+To serve a player started with the dma-buf socket environment variable:
 
 ```sh
 env -u DISPLAY QT_QPA_PLATFORM=wayland ./Native/WaylandPresenter/build/matee-wayland-presenter \
-  --frame-file "$XDG_RUNTIME_DIR/matee-presenter.frames"
+  --socket "$XDG_RUNTIME_DIR/matee-presenter.dmabuf.sock"
 ```
 
 With `WAYLAND_DEBUG=client`, a successful run includes
 `zwlr_layer_shell_v1.get_layer_surface` and `wl_surface.set_input_region`.
+
+## Dma-buf socket transport
+
+With `--socket PATH` the presenter additionally accepts dma-buf frames from the
+Unity player over a Unix `SOCK_SEQPACKET` socket. The Unity-side plugin
+(`Plugins/MateeDmabuf`) exports each render target as an EGL dma-buf and hands
+the fds to the listener with `SCM_RIGHTS` plus the shared 232-byte metadata
+payload from `DmabufProtocol.h`. The listener first *validates* each frame by
+importing it as an EGLImage on its own offscreen context, which is explicitly
+pinned to the NVIDIA dGPU (`ensureEglContext`); the display window then imports
+it for real on Qt's EGL context. Qt's context is not hard-pinned — on a hybrid
+machine the Wayland-platform EGL dispatch already resolves it to the NVIDIA
+dGPU, and the presenter logs `GL_VENDOR` at init as a runtime guard — so no
+risky `__EGL_VENDOR_LIBRARY_FILENAMES` pin is shipped (that env var breaks EGL
+display creation here). The listener then releases the fd into a bounded
+triple-buffer ring (`DmabufReleaseRing.h`, drop-oldest) so in-flight fds never
+pile up.
+
+The imported texture is drawn as a premultiplied-alpha GL quad covering
+the whole framebuffer, with the viewport scaled by `devicePixelRatioF()`.
+Note the capture render target is created at the player's *windowed* size
+(`Screen.width x Screen.height`, which Unity reports in logical pixels), so
+under fractional scaling the frame is upscaled by the scale factor rather than
+mapped 1:1 — e.g. at KDE Scale 1.25 a 1536x1052 RT is drawn across 1920x1315
+physical pixels. The Unity-side `WaylandFrameBridge` logs `Screen` vs
+`Display.main` native resolution at startup so this is observable in
+`Player.log`. After each
+successful import+draw the presenter sends an 8-byte release notice back to the
+plugin (`sendReleaseBack`); the Unity-side capture coroutine skips producing a
+new frame while the previous one is still busy (timeout fallback: 4x the capture
+interval, so a lost notice never stalls the pet). The plugin tracks this with
+`GetLastReleasedSeq()`/`GetExportCount()` exports.
+
+Control data (placement/flags/output) rides the dma-buf meta — there is no frame
+file. The socket is provisioned by `launch.sh` inside the per-run transport
+directory (unconditionally); the plugin reconnects automatically if the listener
+is not up yet or the connection breaks.
 
 ## Window sitting
 
@@ -77,19 +117,28 @@ not window titles. Missing `hidden` or `maximizeMode` capability disables sittin
 with a warning while preserving native presentation. Snapshot expiry detaches the
 pet and starts observer recovery; no global settings or XWayland fallback are used.
 
-## Transport version 3
+## Transport contract
 
-Rebuild the player and presenter together. Older frame versions are rejected.
-The 256-byte little-endian header contains RGBA dimensions/stride/slot metadata
-at offsets 0–55; global logical x/y/width/height floats at 56–71; flags at 72;
-a NUL-terminated UTF-8 output name (128 bytes) at 80; output x/y/width/height and
-scale floats at 208–227. Remaining bytes are reserved zeroes. Flags are topmost
-(1), vertical flip (2), keyboard capture (4), and seated (8).
+Rebuild the player and presenter together; the shared protocol lives in
+`DmabufProtocol.h` and is pinned by the `presenter-protocol` test suite.
+Unknown magics, versions, and message types are rejected, not misrouted. The
+socket carries two message kinds, sniffed by magic:
 
-Capture freezes placement, output, layer flags, and occlusion before asynchronous
-GPU readback. The presenter scales the raster into the logical rectangle and maps
-pointer input back to raster pixels. It recreates the layer surface when changing
-outputs outside a held drag, applying margins relative to that output's origin. Seated masks update
-with every accepted frame; other masks update at 15 Hz. After two seconds without
-a valid frame, the presenter hides and stops its heartbeat so Unity can restore
-its source surface.
+- `FRAME` — the 232-byte control meta (magic `MATEEDMB`, version 1: pixel
+  dimensions, fourcc, modifier, per-plane strides/offsets, logical rectangle,
+  flags, sequence number, output name and origin) plus the frame's plane fds
+  via `SCM_RIGHTS`. Control data (placement, flags, output) rides this meta;
+  there is no frame file.
+- `MASK` — pure alpha data: a `{width, height, flip, format}` header plus
+  `width*height` Alpha8 bytes, no fds. It is produced on Unity's own 15 Hz
+  clock, independent of display capture pacing.
+
+Flags are topmost (1), vertical flip (2), keyboard capture (4), and seated (8).
+The presenter applies control data on arrival, maps pointer input back to frame
+pixels using the meta's dimensions, and recreates the layer surface when
+changing outputs outside a held drag, applying margins relative to that output's
+origin. The input region is derived from the socket mask (`maskRegion()`,
+median-alpha rule); mask updates are throttled to 15 Hz except while seated or
+when placement/output changes. After two seconds without control data, the
+presenter hides and stops its heartbeat so Unity can restore its source
+surface.

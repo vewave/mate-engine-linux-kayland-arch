@@ -35,6 +35,9 @@ fi
 if [[ "${MATEENGINE_SKIP_FILE_BROWSER_BUILD:-0}" != 1 ]]; then
     "$script_dir/scripts/build-file-browser.sh"
 fi
+if [[ "${MATEENGINE_SKIP_DMABUF_PLUGIN_BUILD:-0}" != 1 ]]; then
+    "$script_dir/scripts/build-dmabuf-plugin.sh"
+fi
 "$script_dir/scripts/prepare-llamalib.sh"
 
 build_log="${MATEENGINE_BUILD_LOG:-$script_dir/Library/Logs/cli-build.log}"

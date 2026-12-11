@@ -158,7 +158,7 @@ under Vulkan the window is opaque. Passing your own `-force-vulkan`,
 temporary transport is removed when the player exits.
 
 The presenter targets 60 captured frames per second by default. Lower values
-reduce readback and memory-bandwidth cost if a particular GPU cannot sustain
+reduce capture and memory-bandwidth cost if a particular GPU cannot sustain
 that rate:
 
 ```sh
@@ -168,6 +168,34 @@ MATEENGINE_PRESENTER_FPS=20 env -u DISPLAY ./launch.sh
 
 This setting controls Unity-to-presenter capture, not Mate Engine's in-app FPS
 limit. Values from 1 through 60 are accepted.
+
+The Unity player exports each captured frame as a DMA-BUF from the render thread
+via `libmatee_dmabuf.so`. The presenter imports each fd
+on its own GL context and draws it as a fullscreen quad at native physical resolution
+(1:1 texel mapping), and paces Unity's capture with a release-back notice so frames are
+never produced faster than the presenter consumes them. This is now unconditional —
+dma-buf is the only display source. The player log records the first export and then
+a summary every 60 frames:
+
+```sh
+rg 'matee-dmabuf' ~/.config/unity3d/Shinymoon/MateEngineX/Player.log
+```
+
+The avatar's input mask also travels over the same socket as a distinct typed `MASK`
+message. Its production is decoupled from the display capture pacing: the
+mask runs on its own 15 Hz clock and its own async readback, so it stays fresh while the
+display animates and the radial menu remains clickable. Two optional gates tune it:
+
+- `MATEENGINE_MASK_DIAG=1` logs the mask send rate on the Unity side (player
+  log) and the mask arrival rate on the presenter side (its stderr), so you can
+  confirm the mask is flowing at ~15 Hz on both ends.
+- `MATEENGINE_MASK_DOWNSCALE=N` blits the captured frame into an N-times-
+  smaller RGBA32 render target on the GPU and reads that back, so the
+  GPU→CPU transfer shrinks by N². Default `4` = 1/16 the mask pixels; set
+  `1` for full resolution (no blit). The mask
+  message carries its own width/height, so the presenter's mapping is generic.
+  N=4 was measured to have no CPU effect and no visible change at the mask
+  edges, so it is the shipped default; an invalid value falls back to `1`.
 
 Extra Unity player arguments can be appended to the launcher command. For
 example, save a dedicated log while testing:
@@ -227,8 +255,9 @@ graphical session with plain `./build.sh`.
 If the model is upside down, retain `Player.log` and check the logged graphics
 API and vertical-flip decision. If animation is choppy, compare the default 60
 FPS with `MATEENGINE_PRESENTER_FPS=30` while recording the GPU, driver, monitor
-layout, scale factor, and resolution. Frame transport currently performs an
-asynchronous GPU readback, so higher rates consume more memory bandwidth.
+layout, scale factor, and resolution. Frame transport is zero-copy dma-buf (no
+GPU readback for the display); the input mask uses its own asynchronous GPU
+readback on a fixed 15 Hz clock.
 
 For stutter only while dragging, enable the opt-in timing counters and drag for
 at least three seconds:

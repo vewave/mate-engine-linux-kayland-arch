@@ -43,6 +43,110 @@ It does not test the animated pet's seat alignment.
 python3 tests/wayland-presenter-live.py ./build/matee-wayland-presenter
 ```
 
+## Dma-buf export gate
+
+The dma-buf socket transport passed its end-to-end live gate on 2026-12-09
+(commit `a79229d` + docs): the player sent its first frame over the Unix socket
+(`first frame sent to presenter socket ... seq=1`), the presenter connected,
+created its offscreen EGL context on the NVIDIA dGPU, and imported 27 sampled
+frames (frame=1..1620) with valid metadata; the presenter's fd count stayed
+stable (44/44/44) proving the release ring bounds in-flight fds; there were zero
+errors and both processes shut down cleanly.
+
+```sh
+# Reproduce the gate from Build/:
+./launch.sh   # expect: socket provisioned, plugin "first frame sent",
+              # presenter "dmabuf import: frame=N" lines, stable fd count (no leak)
+```
+
+## Dma-buf GL rendering gate
+
+The GL-render path passed its end-to-end live gate on 2026-12-09
+(commits `7878b7f`, `1671547`, `d0021bc`, `a550d67`): the player exported frames
+to the presenter socket (`first frame sent ... seq=1 planes=1`), the presenter
+initialized its GL context on the NVIDIA dGPU (`vendor=NVIDIA Corporation`),
+connected the Unity client, and imported frames continuously (frame=240..660,
+planes=1, fourcc=0x34324241, modifier=0x300000000e08014) while drawing them as
+GL quads; the pet was visible on screen (screenshot shows the avatar's distinct
+colors against the desktop); fd counts stayed stable across samples (player
+85→82→82, presenter 50), proving the release ring and release-back pacing bound
+in-flight fds; player CPU was ~41% of one core. Framerate met the "≥ baseline"
+criterion: the transport produced at the same rate (timestamped import counts
+showed 20 fps — the ~20 fps ceiling is the Unity player's own render rate, not a
+transport limit; `DefaultCaptureRate` is 60). The viewport is scaled by
+`devicePixelRatioF()` so the frame maps 1:1 to physical pixels.
+
+```sh
+# Reproduce the gate from Build/:
+./launch.sh   # expect: GL backend on NVIDIA, "dmabuf import: frame=N" lines,
+              # pet visible, stable fd count
+```
+
+## Socket input mask
+
+The presenter also receives the avatar's input mask as a separate typed `MASK`
+message on the same DMA-BUF socket. The mask is produced on its own 15 Hz clock
+and its own async readback, decoupled from display capture pacing, so it
+stays fresh while the display animates and the radial menu stays clickable. The
+mask is eroded by `cellCoveredMedian()` (median alpha per logical cell,
+threshold `AlphaOpaqueThreshold = 8/255`) and applied on arrival.
+
+Fast, headless checks that do **not** need Unity or a display:
+
+```sh
+cmake -S Native/WaylandPresenter -B /tmp/matee-presenter-tests -DBUILD_TESTING=ON
+cmake --build /tmp/matee-presenter-tests -j4
+ctest --test-dir /tmp/matee-presenter-tests --output-on-failure
+```
+
+`presenter-protocol` pins the mask transport contract:
+
+- `cellCoveredMedian()` — strict-majority coverage; the exact 50/50 tie at the
+  threshold resolves to **not** covered (conservative), pinned explicitly.
+- `maskRegion()` — mask→logical-cell mapping (including a mask coarser than the
+  logical grid, which `MATEENGINE_MASK_DOWNSCALE` relies on), y-flip, fully
+  transparent masks, wrong-format rejection, and the majority-vs-tie boundary.
+
+Live behaviour check (needs a graphical session and the player): run the player
+with `MATEENGINE_MASK_DIAG=1 env -u DISPLAY ./launch.sh` and confirm the
+Unity-side log reports a mask send rate near 15 Hz and the presenter reports a
+matching arrival rate with a continuous, gap-free sequence number. Then click
+through the radial menu's Settings option (which does not overlap the avatar) and
+confirm it opens — the regression this transport fixes.
+
+## Pacing and buffering
+
+The pacing goals are met by the shipped stack, verified rather than rewritten:
+
+- Qt 6.12.1's wayland backend already gates commits on `wl_surface.frame`
+  (WAYLAND_DEBUG trace: 477/479 pet-surface commits immediately follow a frame
+  callback; steady-state commit intervals snap to the 120 Hz presentation grid
+  within 0.1 ms). No commit-gating code is needed.
+- The stale-hide watchdog (`poll()`) costs 0.00-0.50% idle CPU (two 2 s
+  samples of the real presenter PID). Follow-up (2026-12-11, commit
+  `5cd393c`): its interval was raised 8 ms -> 700 ms — the check only needs
+  granularity far coarser than the 2 s threshold, so a slower tick cuts
+  wakeups with no measurable CPU change; the hide now fires 2.0-2.7 s after
+  the last frame.
+
+Triple-buffer verification passed on 2026-12-10 (60 s bounded run of the
+committed build, `MATEENGINE_DRAG_DIAGNOSTICS=1 timeout --signal=TERM 60s env -u
+DISPLAY ./launch.sh`): the presenter's fd count stayed at 41 across four samples
+spanning ~32 s and the player's at 86→85 (bounded in-flight fds, no leak); the
+import counter advanced monotonically frame=1→2580 in exact 60-frame samples
+(no duplicate or dropped seqs — the release ring rejects in-flight seqs, pinned
+by `presenter-ring`); zero stalls, stale hides, errors, or warnings.
+
+```sh
+# Reproduce from Build/ (self-cleans via the timeout + launch.sh trap):
+MATEENGINE_DRAG_DIAGNOSTICS=1 timeout --signal=TERM 60s env -u DISPLAY ./launch.sh
+# Expect: "dmabuf import: frame=N" lines at exact 60-frame intervals,
+# monotonic to the end; stable fd counts (sample /proc/<pid>/fd during the run).
+```
+
+The live gate (drag, seated, handoff while dragging the pet) is
+interactive and user-driven; see the acceptance matrix below.
+
 ## Interactive acceptance
 
 Launch the packaged player from `build/`:

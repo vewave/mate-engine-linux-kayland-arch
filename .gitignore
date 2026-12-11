@@ -90,3 +90,8 @@ uWindowCapture.log
 # Native file-browser output is built locally before the Unity build
 Assets/MATE ENGINE - Packages/StandaloneFileBrowser/Plugins/Linux/
 Assets/MATE ENGINE - Packages/StandaloneFileBrowser/Plugins/Linux.meta
+
+# The dma-buf export plugin .so is built locally before the Unity build; the
+# PluginImporter .meta (platform settings) and folder .meta files are committed
+# so Unity applies the Linux64-only settings and the folder GUIDs are stable.
+Assets/MATE ENGINE - Scripts/APIs/Plugins/Linux/x86_64/libmatee_dmabuf.so

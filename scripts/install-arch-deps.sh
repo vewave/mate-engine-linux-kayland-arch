@@ -22,6 +22,11 @@ packages=(
     # Tests and diagnostics
     nodejs python python-dbus python-gobject mesa-utils vulkan-tools
     xorg-xdpyinfo
+    # Input-path probe / validation tooling:
+    # strace counts the per-event rename syscalls; ydotool injects synthetic pointer
+    # streams. ydotool needs the ydotoold daemon, which requires /dev/uinput access
+    # (the ACL on /dev/uinput grants the desktop user rw, so it runs unprivileged).
+    strace ydotool
 )
 
 sudo pacman -S --needed "$@" "${packages[@]}"
