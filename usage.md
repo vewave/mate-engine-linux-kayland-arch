@@ -221,6 +221,10 @@ frame transport needs a vertical flip.
 - Scroll over the model to change its scale.
 - Use the tray/status-notifier menu for lifecycle and window actions.
 
+Hair, skirts, and other spring-bone accessories hang down under the gravity
+shipped in the VRM model itself (models with no gravity stay gravity-free), and
+dragging the window adds a short inertia impulse on top of that.
+
 ## Run only the presenter test
 
 The presenter can show its built-in translucent test shape without Unity:

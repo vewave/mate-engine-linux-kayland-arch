@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using UnityEngine;
+using UniGLTF.SpringBoneJobs.Blittables;
 using UniVRM10;
 using VRM;
 
@@ -18,7 +19,6 @@ public class AvatarGravityController : MonoBehaviour
     private Vector3 currentForce;
 
     private List<VRMSpringBone> springBones = new();
-    private List<VRM10SpringBoneJoint> springBoneJoints = new();
     private Vrm10Instance vrm10Instance;
 
     void Start()
@@ -27,9 +27,6 @@ public class AvatarGravityController : MonoBehaviour
 
         // VRM0 spring bones
         springBones.AddRange(GetComponentsInChildren<VRMSpringBone>(true));
-
-        // VRM1 spring joints
-        springBoneJoints.AddRange(GetComponentsInChildren<VRM10SpringBoneJoint>(true));
 
         // VRM1 runtime handler
         vrm10Instance = GetComponentInParent<Vrm10Instance>();
@@ -50,25 +47,31 @@ public class AvatarGravityController : MonoBehaviour
             currentForce = Vector3.zero;
         }
 
-        // VRM0: set external force
+        // VRM0: ExternalForce is additive with the model's own gravity.
         foreach (var spring in springBones)
         {
             if (spring != null)
                 spring.ExternalForce = currentForce;
         }
 
-        // VRM1: apply gravity dir/power and notify runtime
-        foreach (var joint in springBoneJoints)
+        // VRM1: inject the drag impact as model-level ExternalForce, which the
+        // runtime adds to the model's gravity (gravityDir * gravityPower).
+        // The model's gravity settings are left untouched: overwriting
+        // gravityDir/gravityPower with the impact used to erase the model's
+        // gravity while the window sat still (hair and skirts floated).
+        if (vrm10Instance != null && vrm10Instance.Runtime != null)
         {
-            if (joint == null) continue;
-
-            joint.m_gravityDir = currentForce.normalized;
-            joint.m_gravityPower = currentForce.magnitude;
-
-            if (vrm10Instance != null && vrm10Instance.Runtime != null)
-            {
-                vrm10Instance.Runtime.SpringBone.SetJointLevel(joint.transform, joint.Blittable);
-            }
+            vrm10Instance.Runtime.SpringBone.SetModelLevel(
+                vrm10Instance.transform,
+                new BlittableModelLevel
+                {
+                    ExternalForce = currentForce,
+                    // StopSpringBoneWriteback and SupportsScalingAtRuntime are
+                    // not used by this project; the runtime's initial values
+                    // are false, so the defaults preserve current behavior.
+                    StopSpringBoneWriteback = false,
+                    SupportsScalingAtRuntime = false,
+                });
         }
 
         previousWindowPos = currentWindowPos;
